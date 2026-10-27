@@ -3,10 +3,15 @@ import re
 import zipfile
 import asyncio
 import shutil
+import tempfile
 from telethon import TelegramClient, events
 from telethon.tl.types import InputStickerSetShortName
 from telethon.tl.functions.messages import GetStickerSetRequest
+from dotenv import load_dotenv
 import logging
+
+# Read .env before the credentials below, so the file the README asks for works.
+load_dotenv()
 
 # Configure logging
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
@@ -61,22 +66,25 @@ async def handle_sticker_pack(event):
                 await status_msg.edit("Could not find that sticker pack or it's empty. Please check the link and try again.")
                 return
 
-            # Create a unique folder for this pack
-            pack_folder = f"stickers/{sticker_set_name}"
-            if os.path.exists(pack_folder):
-                shutil.rmtree(pack_folder)  # Clear existing folder if it exists
-            os.makedirs(pack_folder)
+            # Create a folder just for this request, so two users asking for the
+            # same pack at the same time cannot delete each other's files.
+            pack_folder = tempfile.mkdtemp(prefix=f"{sticker_set_name}_", dir='stickers')
 
             # Download all stickers
             total_stickers = len(sticker_set.documents)
+            downloaded = 0
             await status_msg.edit(f"Downloading {total_stickers} stickers from pack '{sticker_set_name}'...")
 
             for i, document in enumerate(sticker_set.documents):
                 # Determine file extension based on MIME type
-                if document.mime_type == 'application/x-tgsticker':
+                mime_type = document.mime_type or ''
+                if mime_type == 'application/x-tgsticker':
                     file_ext = ".tgs"  # Animated stickers
-                elif document.mime_type.startswith('video/'):
-                    file_ext = ".webm"  # Video stickers
+                elif mime_type.startswith('video/'):
+                    # Video stickers are usually video/mp4; only name a file
+                    # .webm when it really is WebM.
+                    subtype = mime_type.split('/', 1)[1].split(';', 1)[0]
+                    file_ext = f".{subtype}" if subtype else ".mp4"
                 else:
                     file_ext = ".webp"  # Regular stickers
 
@@ -84,6 +92,7 @@ async def handle_sticker_pack(event):
 
                 try:
                     await client.download_media(document, file_path)
+                    downloaded += 1
 
                     # Update progress regularly
                     if (i + 1) % 5 == 0 or i == 0 or i == total_stickers - 1:
@@ -93,25 +102,33 @@ async def handle_sticker_pack(event):
                     logger.warning(f"Failed to download sticker {i+1}: {str(dl_error)}")
                     continue
 
-            # Create ZIP archive
-            zip_path = f"stickers/{sticker_set_name}.zip"
+            if downloaded == 0:
+                await status_msg.edit("Failed to download any stickers from that pack. Please try again.")
+                shutil.rmtree(pack_folder, ignore_errors=True)
+                return
+
+            # Create ZIP archive, next to the folder so the walk below cannot
+            # pick the archive up and try to add it to itself.
+            zip_path = f"{pack_folder}.zip"
             with zipfile.ZipFile(zip_path, 'w') as zipf:
                 for root, dirs, files in os.walk(pack_folder):
                     for file in files:
                         file_path = os.path.join(root, file)
                         zipf.write(file_path, arcname=os.path.basename(file_path))
 
-            # Send the ZIP file if it exists and has content
-            if os.path.exists(zip_path) and os.path.getsize(zip_path) > 0:
-                await status_msg.edit(f"Sending sticker pack archive for '{sticker_set_name}'...")
-                await client.send_file(
-                    event.chat_id,
-                    zip_path,
-                    caption=f"Sticker pack: {sticker_set_name}\nTotal stickers: {total_stickers}"
-                )
-                await status_msg.edit("Done! All stickers have been downloaded and sent.")
+            # Send the ZIP file
+            if downloaded < total_stickers:
+                caption = (f"Sticker pack: {sticker_set_name}\n"
+                           f"Stickers: {downloaded} of {total_stickers} (some failed)")
             else:
-                await status_msg.edit("Failed to create the sticker pack archive. No stickers could be downloaded.")
+                caption = f"Sticker pack: {sticker_set_name}\nTotal stickers: {total_stickers}"
+            await status_msg.edit(f"Sending sticker pack archive for '{sticker_set_name}'...")
+            await client.send_file(
+                event.chat_id,
+                zip_path,
+                caption=caption
+            )
+            await status_msg.edit("Done! All stickers have been downloaded and sent.")
 
             # Clean up
             try:

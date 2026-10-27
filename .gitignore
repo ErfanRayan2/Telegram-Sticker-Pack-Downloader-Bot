@@ -205,3 +205,9 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Project specific
+# Telethon auth sessions and the scratch dir the bot downloads into
+*.session
+*.session-journal
+stickers/
